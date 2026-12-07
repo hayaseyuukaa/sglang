@@ -192,19 +192,23 @@ class GatedResidual(nn.Module):
             vecs = self.hc_count * self.hidden_size // 8
             self._split_combine_ok = (
                 self._jit_combine_ok
-                and vecs % (8 * 160) == 0
+                and (vecs % (8 * 160) == 0 or vecs % (8 * 128) == 0)
                 and (self.hidden_size // 8) % (vecs // 8) == 0
             )
             if (
                 self.hc_count == 4
-                and self.hidden_size == 2560
-                and config.hc_per_branch_norm
+                and self.hidden_size in (2048, 2560)
                 and config.params_dtype == torch.bfloat16
+                and not is_hip()
+                and not _is_npu
                 and torch.cuda.is_available()
-                and torch.cuda.get_device_capability()[0] == 10
+                and torch.cuda.get_device_capability()[0] >= 9
             ):
-                # Create before graph capture; all layers on a device share it.
-                self._gate_stream = _hc_gate_stream(torch.cuda.current_device())
+                from sglang.kernels.jit.utils.arch import is_arch_support_pdl
+
+                if is_arch_support_pdl():
+                    # Create before graph capture; all layers on a device share it.
+                    self._gate_stream = _hc_gate_stream(torch.cuda.current_device())
         else:
             self.block_inject_weight = None
 
@@ -331,7 +335,6 @@ class GatedResidual(nn.Module):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
 
         if prepared_norm is not None:
-            assert self.config.hc_per_branch_norm
             assert prepared_norm.shape == hyper_input.shape
             hyper_input_normed = prepared_norm
         elif self.config.hc_per_branch_norm:
@@ -408,8 +411,14 @@ class GatedResidual(nn.Module):
         stream = self._gate_stream
         if (
             stream is not None
-            and hyper_input.shape[0] == 1
+            and hyper_input.is_cuda
+            and hyper_input.ndim == 2
+            and 1 <= hyper_input.shape[0] <= 32
             and hyper_input.dtype == torch.bfloat16
+            and hyper_input.is_contiguous()
+            and hyper_input_normed.is_contiguous()
+            and self.block_inject_weight.weight.dtype == torch.bfloat16
+            and self.block_inject_weight.weight.is_contiguous()
             and not torch.compiler.is_compiling()
         ):
             from sglang.kernels.ops.elementwise.hc_combine_decode import hc_combine_gate
@@ -448,9 +457,18 @@ class GatedResidual(nn.Module):
         if (
             partials is not None
             and next_norm is not None
-            and next_norm.group_size == self.hidden_size
+            and (
+                next_norm.group_size == self.hidden_size
+                or (
+                    next_norm.group_size is None
+                    and next_norm.weight.shape[0] == self.hidden_size
+                )
+            )
             and next_norm.weight.dtype == torch.bfloat16
+            and next_norm.weight.is_contiguous()
             and block_output.dtype == torch.bfloat16
+            and block_output.is_contiguous()
+            and hyper_input.is_contiguous()
         ):
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply_norm,
@@ -488,7 +506,7 @@ class GatedResidual(nn.Module):
             current = torch.cuda.current_stream()
             current.wait_stream(self._gate_stream)
             partials.record_stream(current)
-            return hc_combine_apply(block_output, hyper_input, partials)
+            return hc_combine_apply(block_output.contiguous(), hyper_input, partials)
         assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
         assert block_output.shape[-1] == self.hidden_size
         if block_output.shape[0] == 0:

@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from sglang.kernels.ops.elementwise.hc_combine import hc_combine
+from sglang.kernels.ops.elementwise.hc_combine import hc_combine, hc_combine_split
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -135,6 +135,163 @@ def test_hc_combine_3d_input():
 
     assert out.shape == residual.shape
     torch.testing.assert_close(out, expected, **_TOLERANCES[dtype])
+
+
+@pytest.mark.parametrize("hidden_size", [2048, 2560])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("num_tokens", [1, 4, 16, 32])
+def test_hc_combine_split_correctness(hidden_size, dtype, num_tokens):
+    block_output, residual, normed_residual, inject_weight = _make_inputs(
+        num_tokens, dtype, hs=hidden_size
+    )
+
+    out_split = hc_combine_split(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        HC_COUNT,
+        hidden_size,
+    )
+    out_stock = hc_combine(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        HC_COUNT,
+        hidden_size,
+    )
+    expected = _reference_hc_combine(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        HC_COUNT,
+        hidden_size,
+        compute_dtype=torch.float64,
+    ).to(dtype)
+
+    assert torch.equal(out_split, out_stock)
+    torch.testing.assert_close(out_split, expected, **_TOLERANCES[dtype])
+
+
+def _reference_gemma_rmsnorm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, hc: int, hs: int
+) -> torch.Tensor:
+    x_f = x.float().unflatten(-1, (hc, hs))
+    rrms = torch.rsqrt(x_f.pow(2).mean(dim=-1, keepdim=True) + eps)
+    w = (
+        weight.float().unflatten(-1, (hc, hs))
+        if weight.shape[0] == hc * hs
+        else weight.float().view(1, 1, hs)
+    )
+    return (x_f * rrms * (1.0 + w)).flatten(-2).to(x.dtype)
+
+
+def _can_run_hc_combine_decode() -> bool:
+    if (
+        not torch.cuda.is_available()
+        or torch.version.hip is not None
+        or torch.cuda.get_device_capability()[0] < 9
+    ):
+        return False
+    from sglang.kernels.jit.utils.arch import is_arch_support_pdl
+
+    return is_arch_support_pdl()
+
+
+@pytest.mark.skipif(
+    not _can_run_hc_combine_decode(),
+    reason="hc_combine_decode requires NVIDIA Hopper (SM90) or newer with PDL",
+)
+@pytest.mark.parametrize("hidden_size", [2048, 2560])
+@pytest.mark.parametrize("per_branch_norm", [False, True])
+@pytest.mark.parametrize("num_tokens", [1, 4, 8, 32])
+def test_hc_combine_decode_and_norm_correctness(
+    hidden_size, per_branch_norm, num_tokens
+):
+    from sglang.kernels.ops.elementwise.hc_combine_decode import (
+        hc_combine_apply,
+        hc_combine_apply_norm,
+        hc_combine_gate,
+    )
+
+    dtype = torch.bfloat16
+    eps = 1e-6
+    block_output, residual, normed_residual, inject_weight = _make_inputs(
+        num_tokens, dtype, hs=hidden_size
+    )
+    weight_dim = HC_COUNT * hidden_size if per_branch_norm else hidden_size
+    norm_weight = torch.randn(weight_dim, dtype=dtype, device="cuda") * 0.05
+
+    partials = hc_combine_gate(normed_residual, inject_weight)
+    out_apply = hc_combine_apply(block_output, residual, partials)
+    out_comb, out_norm = hc_combine_apply_norm(
+        block_output, residual, partials, norm_weight, eps
+    )
+
+    out_stock = hc_combine(
+        block_output,
+        residual,
+        normed_residual,
+        inject_weight,
+        HC_COUNT,
+        hidden_size,
+    )
+    expected_norm = _reference_gemma_rmsnorm(
+        out_comb, norm_weight, eps, HC_COUNT, hidden_size
+    )
+
+    assert torch.equal(out_apply, out_stock)
+    assert torch.equal(out_comb, out_stock)
+    torch.testing.assert_close(out_norm, expected_norm, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(
+    not _can_run_hc_combine_decode(),
+    reason="hc_combine_decode requires NVIDIA Hopper (SM90) or newer with PDL",
+)
+@pytest.mark.parametrize("hidden_size", [2048, 2560])
+def test_hc_combine_decode_norm_cuda_graph(hidden_size):
+    from sglang.kernels.ops.elementwise.hc_combine_decode import (
+        hc_combine_apply_norm,
+        hc_combine_gate,
+    )
+
+    dtype = torch.bfloat16
+    eps = 1e-6
+    num_tokens = 4
+    block_output, residual, normed_residual, inject_weight = _make_inputs(
+        num_tokens, dtype, hs=hidden_size
+    )
+    norm_weight = torch.randn(hidden_size, dtype=dtype, device="cuda") * 0.05
+
+    # Warmup before capture
+    p0 = hc_combine_gate(normed_residual, inject_weight)
+    _ = hc_combine_apply_norm(block_output, residual, p0, norm_weight, eps)
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        partials = hc_combine_gate(normed_residual, inject_weight)
+        out_comb, out_norm = hc_combine_apply_norm(
+            block_output, residual, partials, norm_weight, eps
+        )
+
+    block_output.copy_(torch.randn_like(block_output))
+    residual.copy_(torch.randn_like(residual))
+    normed_residual.copy_(torch.randn_like(normed_residual))
+    graph.replay()
+    torch.cuda.synchronize()
+
+    expected_comb = hc_combine(
+        block_output, residual, normed_residual, inject_weight, HC_COUNT, hidden_size
+    )
+    expected_norm = _reference_gemma_rmsnorm(
+        expected_comb, norm_weight, eps, HC_COUNT, hidden_size
+    )
+    assert torch.equal(out_comb, expected_comb)
+    torch.testing.assert_close(out_norm, expected_norm, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":
